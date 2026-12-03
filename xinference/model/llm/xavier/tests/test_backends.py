@@ -4,6 +4,7 @@
 
 import asyncio
 import threading
+from collections import namedtuple
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -471,7 +472,10 @@ async def test_lmcache_real_l1_pressure_keeps_disk_candidates(tmp_path):
         assert not await store.prefetch([1, 2])
         assert store.ready_keys([1, 2]) == [1, 2]
         assert store.take_evicted() == []
-        manager.finish_write(list(held))
+        if store._storage._finish_write_needs_owners:
+            manager.finish_write(list(held), store._storage._l1_owners_of(held))
+        else:
+            manager.finish_write(list(held))
         await _wait_for_disk_writes(store, tmp_path, 2 + len(held))
         manager.clear()
         assert await store.prefetch([1, 2])
@@ -575,3 +579,63 @@ async def test_shared_actor_real_disk_roundtrip(tmp_path, engine, dtype):
     finally:
         await actor.__pre_destroy__()
     assert not list(tmp_path.iterdir())
+
+
+_HashableKey = namedtuple("_HashableKey", ["chunk_hash", "model_name", "kv_rank"])
+
+
+def test_store_finish_write_without_owners_on_lmcache_0_5_6():
+    """On lmcache < 0.5.7, finish_write is called without l1_owners."""
+    storage = object.__new__(module._LMCacheStorage)
+    storage._finish_write_needs_owners = False
+    storage._l1_owners_of = None
+    storage._remote_keys = None
+    storage._namespace = "test"
+    storage._layout = SimpleNamespace()
+    storage._key_type = _HashableKey
+
+    mock_obj = SimpleNamespace(tensor=torch.zeros(8, dtype=torch.uint8))
+    calls = []
+
+    class MockManager:
+        def reserve_write(self, keys, layout):
+            return {storage._key(1): mock_obj}
+
+        def finish_write(self, keys, *args):
+            calls.append((keys, args))
+
+    storage.manager = MockManager()
+    assert storage.store(1, torch.ones(8, dtype=torch.uint8)) is True
+    assert len(calls) == 1
+    assert calls[0][1] == ()  # no l1_owners passed
+
+
+def test_store_finish_write_with_owners_on_lmcache_0_5_7():
+    """On lmcache >= 0.5.7, finish_write is called with l1_owners."""
+    storage = object.__new__(module._LMCacheStorage)
+    storage._finish_write_needs_owners = True
+
+    def fake_l1_owners_of(reserved):
+        return {k: 0 for k in reserved}
+
+    storage._l1_owners_of = fake_l1_owners_of
+    storage._remote_keys = None
+    storage._namespace = "test"
+    storage._layout = SimpleNamespace()
+    storage._key_type = _HashableKey
+
+    mock_obj = SimpleNamespace(tensor=torch.zeros(8, dtype=torch.uint8))
+    calls = []
+
+    class MockManager:
+        def reserve_write(self, keys, layout):
+            return {storage._key(1): mock_obj}
+
+        def finish_write(self, keys, l1_owners=None):
+            calls.append((keys, l1_owners))
+
+    storage.manager = MockManager()
+    assert storage.store(1, torch.ones(8, dtype=torch.uint8)) is True
+    assert len(calls) == 1
+    assert calls[0][1] is not None  # l1_owners was passed
+    assert calls[0][1] == {storage._key(1): 0}

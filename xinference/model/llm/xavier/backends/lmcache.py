@@ -70,6 +70,18 @@ class _LMCacheStorage:
         from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
         from lmcache.v1.distributed.storage_manager import StorageManager
 
+        # lmcache 0.5.7 changed finish_write() to require an l1_owners
+        # argument returned by l1_owners_of().  Detect the installed version
+        # once so the hot path stays branch-free.
+        installed_version = Version(version("lmcache"))
+        self._finish_write_needs_owners = installed_version >= Version("0.5.7")
+        if self._finish_write_needs_owners:
+            from lmcache.v1.distributed.storage_manager import l1_owners_of
+
+            self._l1_owners_of = l1_owners_of
+        else:
+            self._l1_owners_of = None
+
         self._key_type = ObjectKey
         self._group_type = GroupedObjectKeys
         self._spec_type = PrefetchTaskSpec
@@ -214,7 +226,10 @@ class _LMCacheStorage:
             return False
         # Both tensors are flat CPU uint8 with exactly the negotiated page size.
         obj.tensor.view(torch.uint8).reshape(-1).copy_(page)
-        self.manager.finish_write([object_key])
+        if self._finish_write_needs_owners:
+            self.manager.finish_write([object_key], self._l1_owners_of(reserved))
+        else:
+            self.manager.finish_write([object_key])
         return True
 
     def load(
